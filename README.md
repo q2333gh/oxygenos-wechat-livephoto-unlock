@@ -106,7 +106,7 @@ WxOemLivePhotoGate: fallback extractVideo ret=0
 WxOemLivePhotoGate: getVideoMetaData fallback -> {"errorCode":0,"videoPath":"/data/data/com.tencent.mm/cache/temp/LivePhoto/gallery_...","videoSize":7249952,"videoHeight":1296,"videoWidth":1728,"videoDuration":2771,"coverTimeStampMs":1583}
 ```
 
-更详细的技术分析、证据链和限制说明见 [docs/ANALYSIS.md](docs/ANALYSIS.md)。
+更详细的技术分析、证据链和限制说明见 [docs/ANALYSIS.md](docs/ANALYSIS.md)；完整开发过程、工具与反编译方法见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ## 风险与免责声明
 

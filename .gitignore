@@ -1,0 +1,4 @@
+# Build outputs / local secrets
+module/build/
+dist/
+module/debug.keystore

@@ -3,9 +3,14 @@ package local.oxygenos.wx.livephoto.oemgate;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.provider.MediaStore;
 
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
@@ -44,6 +49,31 @@ public class MainHook implements IXposedHookLoadPackage {
         hookCoreConstructor(lpparam.classLoader);
         hookCoreSupport(lpparam.classLoader);
         hookDiagnosticsAndFix(lpparam.classLoader);
+        hookOemErrorLog(lpparam.classLoader);
+    }
+
+    private void hookOemErrorLog(ClassLoader cl) {
+        try {
+            Class<?> logUtil = XposedHelpers.findClass("com.motion.core.utils.LogUtil", cl);
+            XposedBridge.hookAllMethods(logUtil, "e", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        StringBuilder sb = new StringBuilder();
+                        for (Object a : param.args) {
+                            if (sb.length() > 0) {
+                                sb.append(" | ");
+                            }
+                            sb.append(a);
+                        }
+                        XposedBridge.log(TAG + ": OEM_LOG_E " + sb);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook LogUtil failed: " + t);
+        }
     }
 
     private void hookSupportCheck(ClassLoader cl) {
@@ -149,8 +179,29 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(core, "getVideoMetaData", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    XposedBridge.log(TAG + ": getVideoMetaData -> " + param.getResult()
+                    Object result = param.getResult();
+                    XposedBridge.log(TAG + ": getVideoMetaData -> " + result
                             + " ex=" + param.getThrowable());
+                    if (isVideoMetadataOk(result)) {
+                        return;
+                    }
+                    if (param.args.length < 2 || !(param.args[0] instanceof Number)) {
+                        return;
+                    }
+                    try {
+                        long mediaId = ((Number) param.args[0]).longValue();
+                        String videoPath = (String) param.args[1];
+                        Context ctx = (Context) XposedHelpers.getObjectField(
+                                param.thisObject, "mContext");
+                        String fixed = fallbackGetVideoMetaData(
+                                param.thisObject, ctx, mediaId, videoPath);
+                        XposedBridge.log(TAG + ": getVideoMetaData fallback -> " + fixed);
+                        if (fixed != null) {
+                            param.setResult(fixed);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + ": getVideoMetaData fallback failed: " + t);
+                    }
                 }
             });
 
@@ -241,6 +292,175 @@ public class MainHook implements IXposedHookLoadPackage {
                     || head.contains("GCamera:MotionPhoto='1'");
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    private static boolean isVideoMetadataOk(Object result) {
+        if (!(result instanceof String)) {
+            return false;
+        }
+        try {
+            JSONObject jo = new JSONObject((String) result);
+            return jo.optInt("errorCode", -1) == 0
+                    && !jo.optString("videoPath", "").isEmpty();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String getMediaDataPath(Context ctx, long mediaId) {
+        if (ctx == null) {
+            return null;
+        }
+        Uri uri = MediaStore.Files.getContentUri("external", mediaId);
+        try (Cursor c = ctx.getContentResolver().query(
+                uri, new String[]{"_data"}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": getMediaDataPath failed: " + t);
+        }
+        return null;
+    }
+
+    private static String fallbackGetVideoMetaData(
+            Object coreObj, Context ctx, long mediaId, String videoPath) {
+        if (ctx == null || videoPath == null || videoPath.isEmpty()) {
+            return null;
+        }
+        String sourcePath = getMediaDataPath(ctx, mediaId);
+        XposedBridge.log(TAG + ": fallback sourcePath=" + sourcePath
+                + " dest=" + videoPath);
+        if (sourcePath == null || sourcePath.isEmpty()) {
+            return null;
+        }
+        File destFile = new File(videoPath);
+        File parent = destFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        int ret = extractVideoNative(coreObj, sourcePath, videoPath);
+        XposedBridge.log(TAG + ": fallback extractVideo ret=" + ret);
+        if (ret != 0) {
+            return null;
+        }
+        if (!destFile.isFile() || destFile.length() == 0) {
+            XposedBridge.log(TAG + ": fallback destination missing/empty");
+            return null;
+        }
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        int width = 0;
+        int height = 0;
+        int duration = 0;
+        try {
+            mmr.setDataSource(videoPath);
+            width = parseInt(mmr.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 0);
+            height = parseInt(mmr.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 0);
+            duration = parseInt(mmr.extractMetadata(
+                    MediaMetadataRetriever.METADATA_KEY_DURATION), 0);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fallback MediaMetadataRetriever failed: " + t);
+        } finally {
+            try {
+                mmr.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            JSONObject jo = new JSONObject();
+            jo.put("errorCode", 0);
+            jo.put("videoPath", videoPath);
+            jo.put("videoSize", destFile.length());
+            jo.put("videoHeight", height);
+            jo.put("videoWidth", width);
+            jo.put("videoDuration", duration);
+            jo.put("coverTimeStampMs", parseCoverTimestampMs(sourcePath));
+            return jo.toString();
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fallback build json failed: " + t);
+            return null;
+        }
+    }
+
+    private static int extractVideoNative(Object coreObj, String sourcePath, String destPath) {
+        try {
+            Object r = XposedHelpers.callMethod(coreObj, "extractVideo",
+                    sourcePath, destPath);
+            if (r instanceof Integer) {
+                return (Integer) r;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fallback call extractVideo failed: " + t);
+        }
+        try (FileOutputStream out = new FileOutputStream(destPath)) {
+            ClassLoader cl = coreObj.getClass().getClassLoader();
+            Class<?> decodeCls = XposedHelpers.findClass(
+                    "com.motion.core.olive.decoder.OLiveDecode", cl);
+            Object decoder = XposedHelpers.callStaticMethod(
+                    decodeCls, "create", sourcePath);
+            boolean live = (Boolean) XposedHelpers.callMethod(decoder, "isLivePhoto");
+            if (!live) {
+                return 3;
+            }
+            Object photo = XposedHelpers.callMethod(decoder, "decode");
+            if (photo == null) {
+                return 3;
+            }
+            boolean ok = (Boolean) XposedHelpers.callMethod(decoder, "exportVideo", out);
+            return ok ? 0 : 3;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": fallback OLiveDecode failed: " + t);
+            return 3;
+        }
+    }
+
+    private static int parseInt(String s, int def) {
+        try {
+            return s == null ? def : Integer.parseInt(s.trim());
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static long parseCoverTimestampMs(String path) {
+        try (RandomAccessFile raf = new RandomAccessFile(path, "r")) {
+            int n = (int) Math.min(raf.length(), 384 * 1024);
+            byte[] buf = new byte[n];
+            raf.readFully(buf);
+            String head = new String(buf, StandardCharsets.ISO_8859_1);
+            return findUsageTimestampMs(head,
+                    "OpCamera:MotionPhotoPrimaryPresentationTimestampUs=");
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static long findUsageTimestampMs(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) {
+            return 0L;
+        }
+        int p = i + key.length();
+        char quote = ' ';
+        if (p < s.length() && (s.charAt(p) == '"' || s.charAt(p) == '\'')) {
+            quote = s.charAt(p);
+            p++;
+        }
+        int end = p;
+        while (end < s.length() && Character.isDigit(s.charAt(end))) {
+            end++;
+        }
+        if (end <= p) {
+            return 0L;
+        }
+        try {
+            long us = Long.parseLong(s.substring(p, end));
+            return us / 1000L;
+        } catch (Throwable t) {
+            return 0L;
         }
     }
 }

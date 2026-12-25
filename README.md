@@ -24,11 +24,12 @@
    `o_is_live_photo`、`o_video_width`、`o_video_height`。  
    但 OxygenOS 16 的 MediaProvider 是 Google 版（`com.google.android.providers.media.module`），数据库 `external.db` 中没有这些列，查询抛异常后返回空 `HashMap`。微信因此永远不会把普通图片转换成 `GalleryItem$LivePhotoMediaItem`（type 6），预览页也就不会出现「实况」开关。
 
-本模块同时处理这两层：
+本模块同时处理这些层：
 
 - 把 `LivePhotoSupportCheck.isDeviceSupport()`、`LivePhotoCore.isSupport()`、`mDeviceSupport` 打开
 - 让 `LivePhotoCore.isLivePhoto(List)` 在原始查询为空时回退到 OxygenOS 16 MediaStore 真正存在的 `_special_format = 2`（Motion Photo / O-Live 标记）
 - 如果 `_special_format` 也不可用，再回退到读取图片头部 XMP 中的 `OpCamera:OLivePhotoVersion` / `GCamera:MotionPhoto="1"`
+- 当点击实况发送时，`LivePhotoCore.getVideoMetaData()` 同样会因为查询 `o_*` 列失败而返回 `errorCode=4`（表现为实况勾选被立刻取消、“原图”提示无法读取媒体）。模块会回退到标准 `_data` 路径，调用 OEM 的 `OLiveDecode` / `extractVideo` 抽出视频，并用 `MediaMetadataRetriever` 补齐元数据后返回 `errorCode=0`
 
 这里不修改 `/system/framework/oplus-framework.jar`，也不修改系统属性，只作用于微信进程（作用域 `com.tencent.mm`）。
 
@@ -98,7 +99,11 @@ WxOemLivePhotoGate: isLivePhoto called ids=138
 WxOemLivePhotoGate: isLivePhoto original size=0 ex=null
 WxOemLivePhotoGate: fallback _special_format query ok, live=90
 WxOemLivePhotoGate: isLivePhoto fallback size=90
-WxOemLivePhotoGate: getVideoMetaData -> {"errorCode":0,"videoPath":"/data/data/com.tencent.mm/cache/temp/LivePhoto/gallery_...","videoSize":0,"videoHeight":1296,"videoWidth":1728,"videoDuration":0,"coverTimeStampMs":0} ex=null
+WxOemLivePhotoGate: OEM_LOG_E LivePhotoCore | [getVideoMetaData] fail to query, e = Invalid column o_is_live_photo
+WxOemLivePhotoGate: getVideoMetaData -> {"errorCode":4,"videoPath":"",...} ex=null
+WxOemLivePhotoGate: fallback sourcePath=/storage/emulated/0/DCIM/Camera/IMG...jpg
+WxOemLivePhotoGate: fallback extractVideo ret=0
+WxOemLivePhotoGate: getVideoMetaData fallback -> {"errorCode":0,"videoPath":"/data/data/com.tencent.mm/cache/temp/LivePhoto/gallery_...","videoSize":7249952,"videoHeight":1296,"videoWidth":1728,"videoDuration":2771,"coverTimeStampMs":1583}
 ```
 
 更详细的技术分析、证据链和限制说明见 [docs/ANALYSIS.md](docs/ANALYSIS.md)。

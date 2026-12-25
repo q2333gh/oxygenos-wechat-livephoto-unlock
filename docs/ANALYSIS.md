@@ -131,9 +131,33 @@ WxOemLivePhotoGate: getVideoMetaData -> {"errorCode":0,"videoPath":"/data/data/c
 
 说明 OEM 的 O-Live 解码 / 视频抽取逻辑在 OxygenOS 16 上本身可用，缺的只是 `isLivePhoto` 的 MediaStore 查询。
 
-### 3.5 为什么 getVideoMetaData 仍能工作
+### 3.5 点击发送时的第二个失败点：getVideoMetaData 返回 errorCode=4
 
-`getVideoMetadata(long)` 的 OEM MediaStore query 失败后，外层 `catch` 并未把 `errorCode` 改成非零；随后 `getVideoMetaData()` 发现返回路径为空，会调用 `getFilePathFromMediaId(mediaId)`，它只用标准 `_data` 列查询，能够拿到图片真实路径，再走 OEM 自带的 `OLiveDecode` 解析实况 JPEG 并导出视频。因此在 `isLivePhoto` 被修复后，后续获取视频元数据链路可以正常工作。
+修好 `isLivePhoto` 后，相册能出现实况开关了，但点击发送按钮会立刻取消勾选，“原图”也会提示无法读取媒体。抓日志发现：
+
+```text
+OEM_LOG_E LivePhotoCore | [getVideoMetaData] fail to query, e = Invalid column o_is_live_photo
+WxOemLivePhotoGate: getVideoMetaData -> {"errorCode":4,"videoPath":"","videoSize":0,...} ex=null
+```
+
+原因还是同一组缺失的 Oplus 私有列：OEM `getVideoMetadata(long)` 查询 `o_is_live_photo` 等列时失败，进入内层 catch 并返回 `errorCode=4`。公众号/UI 校验视频元数据失败，所以勾选被取消、“原图”也读不到媒体。
+
+模块在 `getVideoMetaData` 返回非 0 或空路径时进行回退：
+
+1. 用标准 MediaStore `_data` 列按 mediaId 取到原始实况 JPG 路径
+2. 调用 OEM `LivePhotoCore.extractVideo(sourcePath, destPath)`（内部即 `OLiveDecode` 解析 O-Live JPEG 并导出 MP4）；若反射失败再直接调用 `OLiveDecode.create/isLivePhoto/decode/exportVideo`
+3. 用 `MediaMetadataRetriever` 读取导出视频的宽高和时长
+4. 从原 JPG 头部 XMP 解析 `MotionPhoto*TimestampUs` 得到 `coverTimeStampMs`
+5. 组装 `{"errorCode":0,"videoPath":...,"videoSize":...,"videoHeight":...,"videoWidth":...,"videoDuration":...,"coverTimeStampMs":...}` 返回给微信
+
+实测日志：
+
+```text
+WxOemLivePhotoGate: fallback extractVideo ret=0
+WxOemLivePhotoGate: getVideoMetaData fallback -> {"errorCode":0,"videoPath":"/data/data/com.tencent.mm/cache/temp/LivePhoto/gallery_...","videoSize":7249952,"videoHeight":1296,"videoWidth":1728,"videoDuration":2771,"coverTimeStampMs":1583}
+```
+
+之后实况开关保持勾选，发送成功。
 
 ## 4. 模块实现
 
@@ -148,7 +172,8 @@ Hook 点：
 | `LivePhotoCore` 构造方法 | after 把 `mDeviceSupport` 设为 `true` |
 | `LivePhotoCore.isSupport()` | before 强制返回 `true` |
 | `LivePhotoCore.isLivePhoto(List)` | 原结果为空/异常时，用 `_special_format=2` 重新查询并返回 `HashMap<Long,Boolean>`；若该列不可用，则读取 `_data` 文件头 384 KiB 检查 `OpCamera:OLivePhotoVersion` / `GCamera:MotionPhoto` |
-| `initCore` / `getCoreMetaData` / `getVideoMetaData` / `exportLivePhoto` | 仅日志，方便诊断 |
+| `LivePhotoCore.getVideoMetaData(long, String)` | 原结果 `errorCode != 0` 或路径为空时，回退取 `_data` 路径、调用 OEM `extractVideo`/`OLiveDecode` 导出 MP4、用 `MediaMetadataRetriever` 补齐元数据并返回 `errorCode=0` 的 JSON |
+| `initCore` / `getCoreMetaData` / `exportLivePhoto` | 仅日志，方便诊断 |
 
 不修改系统 jar 或系统属性，仅作用于 `com.tencent.mm` 进程。
 
